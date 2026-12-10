@@ -544,6 +544,12 @@ export class Paginator extends HTMLElement {
     #swipePreview
     #peekView
     #peekLoadToken = 0
+    // The peek load in flight: { index, direction, promise }. A second request
+    // for the same neighbour joins it instead of restarting the load.
+    #peekPending = null
+    #peekSyncScheduled = false
+    // Which way the reader last turned a page: 1 forward, -1 back.
+    #travel = 1
     // ── Page-peel (MER-171 v2) ────────────────────────────────────────────
     // When a curl delegate is installed, this paginator is in curl mode: its
     // own slide animation and swipe preview stay out of the way, touch drags
@@ -913,29 +919,50 @@ export class Paginator extends HTMLElement {
         this.#container.append(this.#view.element)
         return this.#view
     }
-    async #ensurePeekView(direction) {
+    #ensurePeekView(direction) {
         const index = this.#adjacentIndex(direction)
-        if (index == null || this.scrolled) return
+        if (index == null || this.scrolled) return Promise.resolve()
         const existing = this.#peekView
         if (existing?.index === index && existing.direction === direction) {
             this.#positionPeekView()
-            return
+            return Promise.resolve()
         }
+        const pending = this.#peekPending
+        if (pending?.index === index && pending.direction === direction) return pending.promise
         this.#destroyPeekView()
         const token = ++this.#peekLoadToken
+        const promise = this.#loadPeekView(index, direction, token).finally(() => {
+            if (this.#peekPending?.promise === promise) this.#peekPending = null
+        })
+        this.#peekPending = { index, direction, promise }
+        return promise
+    }
+    async #loadPeekView(index, direction, token) {
         const peek = new View({
             container: this,
-            onExpand: () => {},
+            // Late growth (fonts, images) changes the peek's page count, and
+            // with it where its last page sits: keep it in place.
+            onExpand: () => {
+                if (this.#peekView?.view === peek) this.#positionPeekView()
+            },
         })
         peek.element.style.position = 'absolute'
         peek.element.style.top = '0'
         peek.element.style.left = '0'
         peek.element.style.pointerEvents = 'none'
         const src = await Promise.resolve(this.sections[index].load()).catch(() => null)
-        if (token !== this.#peekLoadToken || !src) {
+        // Every finished section load is paired with an unload, including the
+        // loads this peek gives up on.
+        const discard = () => {
             peek.destroy()
-            return
+            peek.element.remove()
+            if (src) this.sections[index]?.unload?.()
         }
+        if (token !== this.#peekLoadToken || !src) return discard()
+        // An iframe loads only while it is in the document, so the peek must
+        // be attached before its load is awaited. It shows nothing until then
+        // (the iframe is `display: none` until it has loaded and laid out).
+        this.#container.append(peek.element)
         try {
             await peek.load(src, doc => {
                 if (doc.head) {
@@ -955,19 +982,15 @@ export class Paginator extends HTMLElement {
                 }))
             }, ({ vertical, rtl }) => this.#computeLayout(vertical, rtl))
         } catch {
-            peek.destroy()
-            return
+            return discard()
         }
-        if (token !== this.#peekLoadToken) {
-            peek.destroy()
-            return
-        }
+        if (token !== this.#peekLoadToken) return discard()
         this.#peekView = { view: peek, index, direction }
-        this.#container.append(peek.element)
         this.#positionPeekView()
     }
     #destroyPeekView() {
         this.#peekLoadToken += 1
+        this.#peekPending = null
         const peek = this.#peekView
         if (!peek) return
         peek.view.destroy()
@@ -981,32 +1004,66 @@ export class Paginator extends HTMLElement {
         if (!peek || this.scrolled) return
         const axis = this.#vertical ? 'top' : 'left'
         const cross = this.#vertical ? 'left' : 'top'
-        const homeOffset = this.#container[this.scrollProp]
+        // A prepared peel has silently translated the container onto the
+        // target page; the peek is placed against the page the reader is on.
+        const homeOffset = this.#peelState
+            ? this.size * (this.#rtl ? -this.#peelState.homePage : this.#peelState.homePage)
+            : this.#container[this.scrollProp]
         const peekSize = Math.round(peek.view.element.getBoundingClientRect()[this.sideProp] / this.size)
         if (!peekSize) return
         const peekLastContentPage = Math.max(1, peekSize - 2)
-        const startOffset = peek.direction > 0
+        // The peek's first page must land on the main view's trailing padding
+        // page (next) or its last page on the leading one (prev). In a
+        // right-to-left book pages run leftwards, so the next section lies to
+        // the left and the two placements swap.
+        const after = (peek.direction > 0) !== (this.#rtl && !this.#vertical)
+        const startOffset = after
             ? homeOffset
             : homeOffset - this.size - (peekLastContentPage * this.size)
         peek.view.element.style[axis] = `${startOffset}px`
         peek.view.element.style[cross] = '0px'
     }
+    // Which neighbour to load ahead of a turn from the page on screen: 1 (next
+    // section), -1 (previous section), or 0 for none. Only the peel engine
+    // shows the peek, so without it none is wanted. Loading a section is a
+    // full layout on the main thread, so only the edge the reader is heading
+    // for is loaded ahead: entering a chapter does not load the one just
+    // left. A turn the other way loads its neighbour through ensurePeek().
+    #wantedPeekDirection() {
+        if (this.scrolled || !this.#view || !this.#curlDelegate) return 0
+        if (this.#travel >= 0)
+            return this.page >= this.#lastContentPage && this.#adjacentIndex(1) != null ? 1 : 0
+        return this.page <= this.#firstContentPage && this.#adjacentIndex(-1) != null ? -1 : 0
+    }
     #syncPeekView() {
-        if (this.scrolled || !this.#view) {
+        const direction = this.#wantedPeekDirection()
+        if (!direction) {
             this.#destroyPeekView()
             return
         }
-        const atFirstContent = this.page <= this.#firstContentPage
-        const atLastContent = this.page >= this.#lastContentPage
-        if (atLastContent && this.#adjacentIndex(1) != null) {
-            this.#ensurePeekView(1)
+        const index = this.#adjacentIndex(direction)
+        const have = this.#peekView ?? this.#peekPending
+        if (have?.index === index && have.direction === direction) {
+            if (this.#peekView) this.#positionPeekView()
             return
         }
-        if (atFirstContent && this.#adjacentIndex(-1) != null) {
-            this.#ensurePeekView(-1)
-            return
-        }
+        // A peek built for another place can sit over the page now on screen:
+        // drop it at once. Its replacement costs a section load and layout on
+        // the main thread, so it waits until the turn that brought the reader
+        // here has settled; a turn that needs it sooner asks ensurePeek().
         this.#destroyPeekView()
+        if (this.#peekSyncScheduled) return
+        this.#peekSyncScheduled = true
+        const run = () => {
+            this.#peekSyncScheduled = false
+            // A prepared peel is showing its peek, and a load in flight was
+            // asked for by a turn: neither may be replaced from here.
+            if (this.#peelState || this.#peekPending) return
+            const wanted = this.#wantedPeekDirection()
+            if (wanted) this.#ensurePeekView(wanted)
+        }
+        if (typeof requestIdleCallback === 'function') requestIdleCallback(run, { timeout: 500 })
+        else setTimeout(run, 120)
     }
     #beforeRender({ vertical, rtl, background }) {
         return this.#computeLayout(vertical, rtl, { updateChrome: true, background })
@@ -1074,9 +1131,11 @@ export class Paginator extends HTMLElement {
         if (!delegate) {
             this.#peelState = null
             this.#peelWarm = null
+            this.#destroyPeekView()
             return
         }
         this.#schedulePeelWarm()
+        this.#syncPeekView()
     }
     // The loaded peek view for a boundary turn in `direction`, or null when
     // the peel cannot reveal it live (peek missing, still loading, built for
@@ -1096,6 +1155,29 @@ export class Paginator extends HTMLElement {
         const first = 1, last = this.pages - 2
         if (direction === 'next' ? this.page < last : this.page > first) return true
         return this.#peekReadyFor(direction) != null
+    }
+    // A boundary turn in `direction` needs the neighbour section loaded as the
+    // peek. True when the reader is on that section edge and a neighbour
+    // exists, whether or not the peek has loaded yet.
+    canPeekTurn(direction) {
+        if (!this.#curlDelegate || this.scrolled || !this.#view?.document) return false
+        const dirSign = direction === 'next' ? 1 : -1
+        if (dirSign > 0 ? this.page < this.#lastContentPage
+            : this.page > this.#firstContentPage) return false
+        return this.#adjacentIndex(dirSign) != null
+    }
+    // Load the peek for a boundary turn in `direction` if it is not there yet
+    // (still loading, or built for the other edge of a one-page section).
+    // Resolves true once preparePeel() can reveal it, false when it cannot.
+    async ensurePeek(direction) {
+        try {
+            if (this.#peekReadyFor(direction)) return true
+            if (!this.canPeekTurn(direction)) return false
+            await this.#ensurePeekView(direction === 'next' ? 1 : -1)
+            return this.#peekReadyFor(direction) != null
+        } catch {
+            return false
+        }
     }
     // Visible columns in the current layout (1 or 2). The peel engine sizes
     // its turning sheet to one column so spreads turn a single page.
@@ -1154,14 +1236,17 @@ export class Paginator extends HTMLElement {
             const boundary = direction === 'next'
                 ? this.page >= this.#lastContentPage
                 : this.page <= this.#firstContentPage
-            if (boundary && !this.#peekReadyFor(direction)) return null
+            const peek = boundary ? this.#peekReadyFor(direction) : null
+            if (boundary && !peek) return null
             const target = direction === 'next' ? this.page + 1 : this.page - 1
             // Spread turns flip a real leaf: its back is the target viewport's
-            // incoming column (pre-mirrored clone). Boundary turns and missing
-            // clones keep the single-page convention — the current page
-            // mirrored behind a paper wash.
-            const spreadBack = direction === 'next' ? warm.nextBack : warm.prevBack
-            const useSpreadBack = !boundary && spreadBack != null
+            // incoming column (pre-mirrored clone), taken from the peek on a
+            // boundary turn. Missing clones keep the single-page convention —
+            // the current page mirrored behind a paper wash.
+            const spreadBack = boundary
+                ? this.#clonePeekBack(peek, { pageW: rect.width, pageH: rect.height })
+                : direction === 'next' ? warm.nextBack : warm.prevBack
+            const useSpreadBack = spreadBack != null
             this.#peelState = { dir: direction, homePage: this.page, boundary }
             this.#peelWarm = null
             this.#peelTranslateTo(target)
@@ -1185,6 +1270,7 @@ export class Paginator extends HTMLElement {
     async commitPeel(direction) {
         const state = this.#peelState
         this.#peelState = null
+        this.#travel = direction === 'next' ? 1 : -1
         if (!state) return direction === 'next' ? this.next() : this.prev()
         if (state.boundary) {
             const dirSign = direction === 'next' ? 1 : -1
@@ -1319,6 +1405,24 @@ export class Paginator extends HTMLElement {
         if (!wrapper) return null
         wrapper.style.transform = 'scaleX(-1)'
         return wrapper
+    }
+    // Boundary spread turn: the back of the leaf is the neighbour section's
+    // viewport that lands there — its first going forward, its last going
+    // back. Built on the turn itself: the peek loads after the warm clones.
+    #clonePeekBack(peek, { pageW, pageH }) {
+        try {
+            if (this.#pageColumns !== 2 || this.#vertical) return null
+            const doc = peek.view.document
+            const pages = Math.round(
+                peek.view.element.getBoundingClientRect()[this.sideProp] / this.size)
+            if (!doc?.body || pages < 3) return null
+            const page = peek.direction > 0 ? 1 : pages - 2
+            return this.#cloneDocPageMirrored(doc, page, {
+                pageW, pageH, size: this.size, pages,
+            })
+        } catch {
+            return null
+        }
     }
     #isPageAnchor(anchor) {
         return !!anchor && typeof anchor === 'object' && anchor.type === 'page'
@@ -2059,6 +2163,7 @@ export class Paginator extends HTMLElement {
     async #turnPage(dir, distance) {
         if (this.#locked) return
         this.#locked = true
+        this.#travel = dir
         const prev = dir === -1
         try {
             const shouldGo = await (prev ? this.#scrollPrev(distance) : this.#scrollNext(distance))
